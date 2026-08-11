@@ -9,8 +9,8 @@
 		<relativePath/> <!-- lookup parent from repository -->
 	</parent>
 	<groupId>com.rajeshkawali</groupId>
-	<artifactId>Springboot-langchain4j</artifactId>
-	<version>0.0.1-SNAPSHOT</version>
+	<artifactId>Springboot-ai-playground</artifactId>
+	<version>1.0.0-SNAPSHOT</version>
 	<name/>
 	<description/>
 	<url/>
