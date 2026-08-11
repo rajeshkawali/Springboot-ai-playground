@@ -1,0 +1,217 @@
+spring:
+  application:
+    name: ai-playground
+  threads:
+    virtual:
+      enabled: true # Java 25 virtual threads for the Tomcat request-handling pool
+
+  http:
+    client:
+      # Local CPU-bound Ollama models (esp. multi-call agents in Module 12, which fan out
+      # concurrent sub-calls) can comfortably exceed the default read-timeout under load -
+      # this raises the shared HTTP client timeout used by Spring AI's Ollama integration.
+      read-timeout: 5m
+      connect-timeout: 30s
+
+  # pgvector and Redis vector-store starters are both on the classpath, but their
+  # autoconfigurations both register a bean named "vectorStore" and collide if
+  # both are active. Module 5 uses pgvector, so Redis's is the one still
+  # excluded (Redis itself is only used by Module 3's "redis" memory strategy
+  # and Module 19's caching, neither of which is a vector store).
+  autoconfigure:
+    exclude:
+      - org.springframework.ai.vectorstore.redis.autoconfigure.RedisVectorStoreAutoConfiguration
+      # Module 3 (Persistent Memory) needs a DataSource, so it's no longer
+      # excluded - but the framework's own JdbcChatMemoryRepository bean would
+      # still be created eagerly at startup, and resolving its SQL dialect
+      # requires a live connection. com.rajeshkawali.ai.memory.ChatMemoryConfig
+      # defines the equivalent bean itself, marked @Lazy, so it's only ever
+      # constructed - and only then requires Postgres to actually be running -
+      # the first time the /api/v1/memory/jdbc/* endpoint is used.
+      - org.springframework.ai.model.chat.memory.repository.jdbc.autoconfigure.JdbcChatMemoryRepositoryAutoConfiguration
+      # Module 18's JwtAuthenticationFilter/ApiKeyAuthenticationFilter populate the
+      # SecurityContext directly and never go through an AuthenticationManager/
+      # UserDetailsService, so Boot's default in-memory user (and its generated-password
+      # log line) would just be dead, confusing noise.
+      - org.springframework.boot.security.autoconfigure.UserDetailsServiceAutoConfiguration
+
+  datasource:
+    url: ${POSTGRES_URL:jdbc:postgresql://localhost:5432/aiplayground}
+    username: ${POSTGRES_USER:aiplayground}
+    password: ${POSTGRES_PASSWORD:aiplayground}
+    hikari:
+      # Postgres is optional infrastructure here (only Module 3's "jdbc" memory
+      # strategy and Module 5+ need it) - without this, Hikari's default
+      # fail-fast pool warm-up would crash the whole app at startup if Postgres
+      # isn't running. A real deployment would instead gate readiness on the DB
+      # being reachable (Module 20) rather than relax this.
+      initialization-fail-timeout: -1
+      # Default is 30s; without Postgres running, a single "jdbc" strategy call
+      # would otherwise hang for ~30-60s before failing. 5s keeps that failure
+      # feedback fast during local development.
+      connection-timeout: 5000
+
+  ai:
+    # --- The model switch -----------------------------------------------
+    # Exactly one of spring-ai's Anthropic/Ollama chat starters activates its
+    # ChatModel bean based on this single property - flip it (or override via
+    # SPRING_AI_MODEL_CHAT env var / the "ollama" Spring profile below) to
+    # move the entire app from Claude to a local model with zero code change.
+    model:
+      chat: anthropic
+
+    anthropic:
+      api-key: ${ANTHROPIC_API_KEY:}
+      chat:
+        options:
+          model: claude-sonnet-4-5
+          temperature: 0.7
+          max-tokens: 2048
+
+    ollama:
+      base-url: ${OLLAMA_BASE_URL:http://localhost:11434}
+      chat:
+        options:
+          model: llama3.1
+          temperature: 0.7
+      embedding:
+        options:
+          # Anthropic has no embeddings API, so embeddings always run through Ollama
+          # locally (Module 4+) regardless of spring.ai.model.chat - "pull" this model
+          # with: docker exec ai-playground-ollama ollama pull nomic-embed-text
+          model: nomic-embed-text
+
+    vectorstore:
+      pgvector:
+        dimensions: 768 # matches nomic-embed-text's output size
+        # false by default so startup never depends on Postgres being reachable
+        # (PgVectorStore's afterPropertiesSet() only touches the DB when this or
+        # schema-validation is true). Flip to true for one run once Postgres is
+        # actually up, to auto-create the "vector"/"hstore" extensions and table.
+        initialize-schema: false
+
+    # Module 8 (Observability): this instrumentation is already active with zero
+    # config, since ChatObservationAutoConfiguration only needs a MeterRegistry
+    # bean, already supplied by spring-boot-starter-actuator. Every ChatModel
+    # call (every module) is timed and counted under the "gen_ai.client.operation"
+    # meter automatically - see /actuator/metrics/gen_ai.client.operation.
+    # log-prompt/log-completion default to false deliberately: turning them on
+    # writes full prompt/response text (potentially containing PII) into logs.
+    chat:
+      observations:
+        log-prompt: false
+        log-completion: false
+        include-error-logging: true
+
+# Module 18 (Security): JWT signing key, API keys, and the demo user's password are all
+# read from environment variables with no hardcoded fallback (unlike ANTHROPIC_API_KEY's
+# empty-string default, which is fine for an optional call - a missing auth secret should
+# fail closed, not silently accept a known default). JwtService generates a random signing
+# key for the process lifetime when JWT_SECRET is unset, rather than falling back to a fixed
+# value. See com.rajeshkawali.security package-info and docs/module-18-security.
+app:
+  security:
+    jwt:
+      secret: ${JWT_SECRET:}
+      expiration-minutes: 60
+    api-keys: ${API_KEYS:}
+    demo-user: ${DEMO_USER:demo}
+    demo-password: ${DEMO_PASSWORD:}
+
+# Module 20 (Production): actuator health, readiness/liveness probes, and /info.
+# probes.enabled unconditionally (not just under Kubernetes auto-detection) so the
+# Dockerfile's own HEALTHCHECK and docker-compose's "app" service healthcheck can both hit
+# /actuator/health/readiness without needing a K8s environment to trigger it.
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      show-details: when-authorized
+      probes:
+        enabled: true
+  info:
+    env:
+      enabled: true
+  health:
+    redis:
+      # Only Module 3's "redis" memory strategy and Module 19 (caching) use
+      # Redis - an unstarted container shouldn't report the whole app DOWN.
+      enabled: false
+    db:
+      # Only Module 3's "jdbc" memory strategy and Module 5+ (pgvector) use
+      # Postgres - same reasoning as redis above.
+      enabled: false
+
+info:
+  app:
+    name: Enterprise AI Playground
+    description: 20-module Spring AI / LangChain4j reference application
+    active-chat-provider: ${spring.ai.model.chat}
+
+springdoc:
+  api-docs:
+    path: /v3/api-docs
+  swagger-ui:
+    path: /swagger-ui.html
+
+logging:
+  level:
+    root: INFO
+    com.rajeshkawali: DEBUG
+    org.springframework.ai: INFO
+
+server:
+  port: 8080
+
+---
+# Activate with: --spring.profiles.active=ollama
+# (or SPRING_PROFILES_ACTIVE=ollama) to run entirely against a local model,
+# no Anthropic API key required.
+spring:
+  config:
+    activate:
+      on-profile: ollama
+  ai:
+    model:
+      chat: ollama
+
+---
+# Module 20 (Production): activate with --spring.profiles.active=prod (or
+# SPRING_PROFILES_ACTIVE=prod), typically combined with "ollama" via a comma-separated
+# list if running against a local model in production too. Everything below overrides -
+# not replaces - the defaults above.
+spring:
+  config:
+    activate:
+      on-profile: prod
+  devtools:
+    add-properties: false
+
+# Structured (ECS-shaped) JSON logs on stdout instead of the plain text format - what a
+# real log aggregator (ELK, Loki, CloudWatch Logs Insights) expects, and DEBUG-level
+# com.rajeshkawali logging (fine for local dev) is dropped back to INFO.
+logging:
+  structured:
+    format:
+      console: ecs
+  level:
+    com.rajeshkawali: INFO
+
+management:
+  endpoint:
+    health:
+      # Never leak dependency/component details (DB, Redis, disk space, etc.) to any
+      # caller in production, authenticated or not - "never" is stricter than the
+      # dev-friendly "when-authorized" default above.
+      show-details: never
+
+# Swagger/OpenAPI is a discovery and debugging aid for the 20 modules during
+# development; a production deployment doesn't need to advertise its full API surface.
+springdoc:
+  api-docs:
+    enabled: false
+  swagger-ui:
+    enabled: false
